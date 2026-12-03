@@ -362,6 +362,14 @@ extern volatile uint32_t itlAWDLSyncOn;
 static bool awdlSchedHonorOff;
 static uint32_t awdlSchedOffSkips, awdlSchedOffStale;
 static inline bool awdlSchedAwdlOff() { return awdlSchedHonorOff && !itlAWDLSyncOn; }
+// Unbind the multi-channel AWDL listener while macOS has AWDL turned off (setAWDL_SYNC_ENABLED 0),
+// so Intel firmware stops 50/50 MCC time-sharing between the station and AWDL channels while idle.
+// Re-adds the listener immediately when macOS turns AWDL back on. Opt-out: -itlawdlnoidleunbind.
+static bool awdlCoexIdleUnbind;
+static uint64_t awdlCoexIdleSinceUS;
+static int awdlCoexIdleUnboundGen = -1;
+static uint32_t awdlCoexIdleUnbinds, awdlCoexIdleReadds, awdlCoexIdleUnbindErrors;
+constexpr uint64_t kAwdlCoexIdleUnbindDelayUS = 5000000ULL;
 // -itlawstart: APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START (41) for macOS, once
 // per extended AW on the follower's clock, as the chip posts it. macOS re-checks the station's traffic only from
 // this event while AWDL is on. itlAWDLAwStart (posted by AirportItlwmV2.cpp's timer) builds the 36-byte payload.
@@ -8226,6 +8234,18 @@ static void awdlCoexPublish()
         root->setProperty("ITLAWDLCoexForwarded", awdlCoexForwarded, 32);
         root->setProperty("ITLAWDLCoexZeroPadTrimmed", awdlCoexZeroPadTrimmed, 32);
         root->setProperty("ITLAWDLCoexMultiState", awdlCoexMultiState);
+        {
+            char idleBuf[160];
+            const bool unbound = awdlCoexIdleUnbind && !awdlCoexAdded && awdlCoexIdleUnboundGen >= 0 &&
+                awdlCoexIdleUnboundGen == awdlCoexGeneration;
+            snprintf(idleBuf, sizeof(idleBuf),
+                     "%s; %s; unbinds %u readds %u errors %u; delay %u ms",
+                     awdlCoexIdleUnbind ? "on" : "off",
+                     unbound ? "unbound" : (awdlCoexAdded ? "bound" : "idle"),
+                     awdlCoexIdleUnbinds, awdlCoexIdleReadds, awdlCoexIdleUnbindErrors,
+                     unsigned(kAwdlCoexIdleUnbindDelayUS / 1000ULL));
+            root->setProperty("ITLAWDLCoexIdleUnbind", idleBuf);
+        }
         root->setProperty("ITLAWDLCoexPhyResult", awdlCoexPhyResult, 32);
         root->setProperty("ITLAWDLCoexMultiBindResult", awdlCoexMultiBindResult, 32);
         root->setProperty("ITLAWDLCoexOwnWidth", uint32_t(awdlCoexOwnWidth), 32);
@@ -9440,7 +9460,7 @@ awdlCoexTxTask(void *arg)
     if (awdlStopping)
         return;
     struct ieee80211com *ic = &sc->sc_ic;
-    const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+    bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
         ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
@@ -9448,8 +9468,9 @@ awdlCoexTxTask(void *arg)
     // the firmware's current domain ("ZZ" with MCC_SOURCE_GET_CURRENT, iwl_mvm_get_current_regdomain). The same
     // read here, every 30 s while associated and no country is learned; it changes nothing by itself. A country the
     // firmware learned from Wi-Fi then goes through the notice's own path, as if its notice had arrived.
-    if (running && !awdlCoexCountryLearned && !awdlCoexCountryPending && awdlCoexAdded &&
-        awdlCoexGeneration == sc->sc_generation) {
+    if (running && !awdlCoexCountryLearned && !awdlCoexCountryPending &&
+        ((awdlCoexAdded && awdlCoexGeneration == sc->sc_generation) ||
+         awdlCoexIdleUnboundGen == sc->sc_generation)) {
         const uint64_t pollNow = awdlUptimeUS();
         if (!awdlCoexCountryPollUS || pollNow - awdlCoexCountryPollUS >= 30000000ULL) {
             awdlCoexCountryPollUS = pollNow;
@@ -9480,6 +9501,74 @@ awdlCoexTxTask(void *arg)
         (!ItlAWDL::countryNoticeUsable(awdlCoexCountryNotice, awdlCoexCountrySource) ||
          ItlAWDL::mccEchoDue(awdlCoexCountryAnswers != 0, mccUptimeSeconds(), awdlCoexCountryAnswerSeconds)))
         that->awdlCoexCountryAnswer(sc);
+    if (awdlCoexIdleUnbind) {
+        const int idleGen = sc->sc_generation;
+        const uint64_t idleNowUS = awdlUptimeUS();
+        if (!running || awdlStopping || awdlCoexBrokenGeneration == idleGen ||
+            awdlCoexStationReadyGen != idleGen || awdlCoexStationTransitionGen == idleGen) {
+            awdlCoexIdleSinceUS = 0;
+            awdlCoexIdleUnboundGen = -1;
+        } else if (awdlCoexAdded && awdlCoexGeneration == idleGen) {
+            awdlCoexIdleUnboundGen = -1;
+            const bool recentData = awdlCoexLastDataUS && idleNowUS >= awdlCoexLastDataUS &&
+                idleNowUS - awdlCoexLastDataUS < kAwdlCoexIdleUnbindDelayUS;
+            const bool busyOp = awdlCoexMovePending || awdlSchedSecondDraining || awdlSchedSecondSwitching ||
+                awdlCoexAddingGen == idleGen || awdlCoexRemovingGen == idleGen || awdlCoexTxSettingUpGen == idleGen;
+            if (awdlCoexMultiActive && awdlSchedAwdlOff() && !recentData && !busyOp) {
+                if (!awdlCoexIdleSinceUS)
+                    awdlCoexIdleSinceUS = idleNowUS;
+                if (idleNowUS - awdlCoexIdleSinceUS >= kAwdlCoexIdleUnbindDelayUS) {
+                    awdlCoexIdleSinceUS = 0;
+                    (void)that->awdlSchedSpCancel(sc);
+                    if (idleGen == sc->sc_generation && !awdlStopping &&
+                        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)) &&
+                        ic->ic_state == IEEE80211_S_RUN &&
+                        awdlCoexStationTransitionGen != idleGen &&
+                        awdlCoexAdded && awdlCoexMultiActive && awdlSchedAwdlOff()) {
+                        const int err = that->awdlCoexListener(sc, false);
+                        if (idleGen == sc->sc_generation) {
+                            if (err) {
+                                awdlCoexBrokenGeneration = idleGen;
+                                ++awdlCoexIdleUnbindErrors;
+                            } else {
+                                awdlCoexIdleUnboundGen = idleGen;
+                                ++awdlCoexIdleUnbinds;
+                            }
+                            awdlCoexPublish();
+                            if (awdlSchedSp)
+                                awdlSchedSpPublish();
+                        }
+                    }
+                    running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+                        ic->ic_opmode == IEEE80211_M_STA &&
+                        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+                }
+            } else {
+                awdlCoexIdleSinceUS = 0;
+            }
+        } else if (!awdlCoexAdded && awdlCoexIdleUnboundGen == idleGen) {
+            awdlCoexIdleSinceUS = 0;
+            if (itlAWDLSyncOn && awdlCoexWant &&
+                awdlCoexAddingGen != idleGen && awdlCoexRemovingGen != idleGen &&
+                awdlCoexTxSettingUpGen != idleGen) {
+                const int err = that->awdlCoexListener(sc, true);
+                if (idleGen == sc->sc_generation) {
+                    if (err == 0 && awdlCoexAdded) {
+                        awdlCoexIdleUnboundGen = -1;
+                        ++awdlCoexIdleReadds;
+                    } else if (err && err != EBUSY && err != ECANCELED) {
+                        awdlCoexBrokenGeneration = idleGen;
+                        awdlCoexIdleUnboundGen = -1;
+                        ++awdlCoexIdleUnbindErrors;
+                    }
+                    awdlCoexPublish();
+                }
+                running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+                    ic->ic_opmode == IEEE80211_M_STA &&
+                    !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+            }
+        }
+    }
     if (running && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
         that->awdlCoexRetarget(sc);
     if (awdlSchedSp && awdlSchedSpOff && awdlSchedResumeAtUS && running && !awdlStopping && awdlCoexAdded &&
@@ -27349,6 +27438,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             timeout_set(&awdlCoexTimer, awdlCoexCycleTimeout, sc);
             timeout_add_sec(&awdlCoexTimer, awdlCoexCycleSecs);
         }
+        awdlCoexIdleUnbind = awdlCoexProbe && awdlCoexMulti && awdlSchedHonorOff && !awdlCoexCycleSecs &&
+            !PE_parse_boot_argn("-itlawdlnoidleunbind", &dummy, sizeof(dummy));
+        awdlCoexIdleSinceUS = 0;
+        awdlCoexIdleUnboundGen = -1;
         uint32_t requestedCoexFilter = 0;
         if (PE_parse_boot_argn("itlawdlcoexfilter", &requestedCoexFilter, sizeof(requestedCoexFilter)) &&
             requestedCoexFilter <= 3)
